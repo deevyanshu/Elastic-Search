@@ -1,0 +1,1059 @@
+
+Conversation with Gemini
+Temporary chat
+give me a production ready example of elastic search in springboot with docker following master slave architecture
+
+In Elasticsearch, the traditional "master-slave" terminology maps to dedicated cluster-manager (master-eligible) nodes and data nodes (with primary and replica shards handling replication and high-availability reads). For quorum and split-brain protection in production, run 3 master-eligible nodes plus data nodes (and optionally coordinating nodes), with security/TLS enabled.
+
+Below is a production-oriented Docker Compose cluster (3 dedicated master nodes + 2 data nodes, with TLS and security enabled) paired with a Spring Boot service using ElasticsearchClient / Spring Data Elasticsearch.   
+Elastic
+
+1. Node Roles in Elasticsearch ("Master-Slave" Equivalent)
+Role (node.roles)	Responsibility	Production Rule
+master (Cluster-manager)	Elects cluster leader, tracks cluster state, creates/deletes indices, assigns shards	Use 3 dedicated master-eligible nodes (odd count) so quorum survives 1 node failure
+data	Stores primary and replica shards, executes CRUD, search, and aggregations	Separate from master nodes under heavy indexing/search load; replicate shards across nodes
+ingest / coordinating	Routes client requests, runs ingest pipelines, aggregates scatter-gather results	Optional dedicated coordinating nodes for high-concurrency traffic
+2. Docker Compose Cluster (docker-compose.yml + .env)
+Create a .env file alongside docker-compose.yml:
+
+Code snippet
+STACK_VERSION=8.15.0
+ELASTIC_PASSWORD=ChangeMeInProd123
+YAML
+services:
+  setup:
+    image: docker.elastic.co/elasticsearch/elasticsearch:${STACK_VERSION}
+    container_name: es-setup
+    command: >
+      bash -c '
+        if [ ! -f /usr/share/elasticsearch/config/certs/ca.zip ]; then
+          bin/elasticsearch-certutil ca --silent --pem -out /usr/share/elasticsearch/config/certs/ca.zip;
+          unzip -q /usr/share/elasticsearch/config/certs/ca.zip -d /usr/share/elasticsearch/config/certs;
+        fi;
+        if [ ! -f /usr/share/elasticsearch/config/certs/certs.zip ]; then
+          bin/elasticsearch-certutil cert --silent --pem \
+            -out /usr/share/elasticsearch/config/certs/certs.zip \
+            --ca-cert /usr/share/elasticsearch/config/certs/ca/ca.crt \
+            --ca-key /usr/share/elasticsearch/config/certs/ca/ca.key \
+            --dns es-master-1,es-master-2,es-master-3,es-data-1,es-data-2,localhost;
+          unzip -q /usr/share/elasticsearch/config/certs/certs.zip -d /usr/share/elasticsearch/config/certs;
+        fi;
+        chown -R 1000:0 /usr/share/elasticsearch/config/certs;
+      '
+    volumes:
+      - es_certs:/usr/share/elasticsearch/config/certs
+    networks:
+      - es_net
+
+  es-master-1: &master-base
+    image: docker.elastic.co/elasticsearch/elasticsearch:${STACK_VERSION}
+    container_name: es-master-1
+    environment:
+      - node.name=es-master-1
+      - cluster.name=prod-es-cluster
+      - node.roles=master
+      - cluster.initial_master_nodes=es-master-1,es-master-2,es-master-3
+      - discovery.seed_hosts=es-master-1,es-master-2,es-master-3
+      - xpack.security.enabled=true
+      - xpack.security.transport.ssl.enabled=true
+      - xpack.security.transport.ssl.verification_mode=certificate
+      - xpack.security.transport.ssl.key=/usr/share/elasticsearch/config/certs/es-master-1/es-master-1.key
+      - xpack.security.transport.ssl.certificate=/usr/share/elasticsearch/config/certs/es-master-1/es-master-1.crt
+      - xpack.security.transport.ssl.certificate_authorities=/usr/share/elasticsearch/config/certs/ca/ca.crt
+      - xpack.security.http.ssl.enabled=true
+      - xpack.security.http.ssl.key=/usr/share/elasticsearch/config/certs/es-master-1/es-master-1.key
+      - xpack.security.http.ssl.certificate=/usr/share/elasticsearch/config/certs/es-master-1/es-master-1.crt
+      - xpack.security.http.ssl.certificate_authorities=/usr/share/elasticsearch/config/certs/ca/ca.crt
+      - ELASTIC_PASSWORD=${ELASTIC_PASSWORD}
+      - "ES_JAVA_OPTS=-Xms1g -Xmx1g"
+    ulimits:
+      memlock:
+        soft: -1
+        hard: -1
+    volumes:
+      - es_master_1_data:/usr/share/elasticsearch/data
+      - es_certs:/usr/share/elasticsearch/config/certs:ro
+    depends_on:
+      setup:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD-SHELL", "curl -k -s -u elastic:${ELASTIC_PASSWORD} https://localhost:9200/_cluster/health | grep -qE '\"status\":\"(green|yellow)\"'"]
+      interval: 15s
+      timeout: 10s
+      retries: 10
+    networks:
+      - es_net
+
+  es-master-2:
+    <<: *master-base
+    container_name: es-master-2
+    environment:
+      - node.name=es-master-2
+      - cluster.name=prod-es-cluster
+      - node.roles=master
+      - cluster.initial_master_nodes=es-master-1,es-master-2,es-master-3
+      - discovery.seed_hosts=es-master-1,es-master-2,es-master-3
+      - xpack.security.enabled=true
+      - xpack.security.transport.ssl.enabled=true
+      - xpack.security.transport.ssl.verification_mode=certificate
+      - xpack.security.transport.ssl.key=/usr/share/elasticsearch/config/certs/es-master-2/es-master-2.key
+      - xpack.security.transport.ssl.certificate=/usr/share/elasticsearch/config/certs/es-master-2/es-master-2.crt
+      - xpack.security.transport.ssl.certificate_authorities=/usr/share/elasticsearch/config/certs/ca/ca.crt
+      - xpack.security.http.ssl.enabled=true
+      - xpack.security.http.ssl.key=/usr/share/elasticsearch/config/certs/es-master-2/es-master-2.key
+      - xpack.security.http.ssl.certificate=/usr/share/elasticsearch/config/certs/es-master-2/es-master-2.crt
+      - xpack.security.http.ssl.certificate_authorities=/usr/share/elasticsearch/config/certs/ca/ca.crt
+      - ELASTIC_PASSWORD=${ELASTIC_PASSWORD}
+      - "ES_JAVA_OPTS=-Xms1g -Xmx1g"
+    volumes:
+      - es_master_2_data:/usr/share/elasticsearch/data
+      - es_certs:/usr/share/elasticsearch/config/certs:ro
+
+  es-master-3:
+    <<: *master-base
+    container_name: es-master-3
+    environment:
+      - node.name=es-master-3
+      - cluster.name=prod-es-cluster
+      - node.roles=master
+      - cluster.initial_master_nodes=es-master-1,es-master-2,es-master-3
+      - discovery.seed_hosts=es-master-1,es-master-2,es-master-3
+      - xpack.security.enabled=true
+      - xpack.security.transport.ssl.enabled=true
+      - xpack.security.transport.ssl.verification_mode=certificate
+      - xpack.security.transport.ssl.key=/usr/share/elasticsearch/config/certs/es-master-3/es-master-3.key
+      - xpack.security.transport.ssl.certificate=/usr/share/elasticsearch/config/certs/es-master-3/es-master-3.crt
+      - xpack.security.transport.ssl.certificate_authorities=/usr/share/elasticsearch/config/certs/ca/ca.crt
+      - xpack.security.http.ssl.enabled=true
+      - xpack.security.http.ssl.key=/usr/share/elasticsearch/config/certs/es-master-3/es-master-3.key
+      - xpack.security.http.ssl.certificate=/usr/share/elasticsearch/config/certs/es-master-3/es-master-3.crt
+      - xpack.security.http.ssl.certificate_authorities=/usr/share/elasticsearch/config/certs/ca/ca.crt
+      - ELASTIC_PASSWORD=${ELASTIC_PASSWORD}
+      - "ES_JAVA_OPTS=-Xms1g -Xmx1g"
+    volumes:
+      - es_master_3_data:/usr/share/elasticsearch/data
+      - es_certs:/usr/share/elasticsearch/config/certs:ro
+
+  es-data-1:
+    image: docker.elastic.co/elasticsearch/elasticsearch:${STACK_VERSION}
+    container_name: es-data-1
+    environment:
+      - node.name=es-data-1
+      - cluster.name=prod-es-cluster
+      - node.roles=data,ingest
+      - cluster.initial_master_nodes=es-master-1,es-master-2,es-master-3
+      - discovery.seed_hosts=es-master-1,es-master-2,es-master-3
+      - xpack.security.enabled=true
+      - xpack.security.transport.ssl.enabled=true
+      - xpack.security.transport.ssl.verification_mode=certificate
+      - xpack.security.transport.ssl.key=/usr/share/elasticsearch/config/certs/es-data-1/es-data-1.key
+      - xpack.security.transport.ssl.certificate=/usr/share/elasticsearch/config/certs/es-data-1/es-data-1.crt
+      - xpack.security.transport.ssl.certificate_authorities=/usr/share/elasticsearch/config/certs/ca/ca.crt
+      - xpack.security.http.ssl.enabled=true
+      - xpack.security.http.ssl.key=/usr/share/elasticsearch/config/certs/es-data-1/es-data-1.key
+      - xpack.security.http.ssl.certificate=/usr/share/elasticsearch/config/certs/es-data-1/es-data-1.crt
+      - xpack.security.http.ssl.certificate_authorities=/usr/share/elasticsearch/config/certs/ca/ca.crt
+      - ELASTIC_PASSWORD=${ELASTIC_PASSWORD}
+      - "ES_JAVA_OPTS=-Xms2g -Xmx2g"
+    ports:
+      - "9200:9200"
+    ulimits:
+      memlock:
+        soft: -1
+        hard: -1
+    volumes:
+      - es_data_1_data:/usr/share/elasticsearch/data
+      - es_certs:/usr/share/elasticsearch/config/certs:ro
+    depends_on:
+      es-master-1:
+        condition: service_healthy
+      es-master-2:
+        condition: service_healthy
+      es-master-3:
+        condition: service_healthy
+    networks:
+      - es_net
+
+  es-data-2:
+    image: docker.elastic.co/elasticsearch/elasticsearch:${STACK_VERSION}
+    container_name: es-data-2
+    environment:
+      - node.name=es-data-2
+      - cluster.name=prod-es-cluster
+      - node.roles=data,ingest
+      - cluster.initial_master_nodes=es-master-1,es-master-2,es-master-3
+      - discovery.seed_hosts=es-master-1,es-master-2,es-master-3
+      - xpack.security.enabled=true
+      - xpack.security.transport.ssl.enabled=true
+      - xpack.security.transport.ssl.verification_mode=certificate
+      - xpack.security.transport.ssl.key=/usr/share/elasticsearch/config/certs/es-data-2/es-data-2.key
+      - xpack.security.transport.ssl.certificate=/usr/share/elasticsearch/config/certs/es-data-2/es-data-2.crt
+      - xpack.security.transport.ssl.certificate_authorities=/usr/share/elasticsearch/config/certs/ca/ca.crt
+      - xpack.security.http.ssl.enabled=true
+      - xpack.security.http.ssl.key=/usr/share/elasticsearch/config/certs/es-data-2/es-data-2.key
+      - xpack.security.http.ssl.certificate=/usr/share/elasticsearch/config/certs/es-data-2/es-data-2.crt
+      - xpack.security.http.ssl.certificate_authorities=/usr/share/elasticsearch/config/certs/ca/ca.crt
+      - ELASTIC_PASSWORD=${ELASTIC_PASSWORD}
+      - "ES_JAVA_OPTS=-Xms2g -Xmx2g"
+    ports:
+      - "9201:9200"
+    ulimits:
+      memlock:
+        soft: -1
+        hard: -1
+    volumes:
+      - es_data_2_data:/usr/share/elasticsearch/data
+      - es_certs:/usr/share/elasticsearch/config/certs:ro
+    depends_on:
+      es-master-1:
+        condition: service_healthy
+      es-master-2:
+        condition: service_healthy
+      es-master-3:
+        condition: service_healthy
+    networks:
+      - es_net
+
+volumes:
+  es_certs:
+  es_master_1_data:
+  es_master_2_data:
+  es_master_3_data:
+  es_data_1_data:
+  es_data_2_data:
+
+networks:
+  es_net:
+    driver: bridge
+Host OS check: Ensure vm.max_map_count is at least 262144 on the Docker host (sudo sysctl -w vm.max_map_count=262144). In production, size heap to at most 50% of container RAM (and no more than ~31 GB to preserve compressed OOPs), and set container mem_limit to roughly 2x heap.
+
+3. Spring Boot Configuration (pom.xml & application.yml)
+XML
+<dependency>
+    <groupId>org.springframework.boot</groupId>
+    <artifactId>spring-boot-starter-web</artifactId>
+</dependency>
+<dependency>
+    <groupId>org.springframework.boot</groupId>
+    <artifactId>spring-boot-starter-data-elasticsearch</artifactId>
+</dependency>
+<dependency>
+    <groupId>org.springframework.boot</groupId>
+    <artifactId>spring-boot-starter-actuator</artifactId>
+</dependency>
+Copy ca.crt out of es_certs (or mount es_certs into your app container) and configure src/main/resources/application.yml:
+
+YAML
+spring:
+  elasticsearch:
+    uris: https://localhost:9200,https://localhost:9201
+    username: elastic
+    password: ${ELASTIC_PASSWORD:ChangeMeInProd123}
+    connection-timeout: 5s
+    socket-timeout: 30s
+    ssl:
+      bundle: es-ca
+
+  ssl:
+    bundle:
+      pem:
+        es-ca:
+          truststore:
+            certificate: file:./certs/ca/ca.crt
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info,elasticsearch
+4. Document, Repository, and Service Code
+Document (ProductDocument.java)
+Explicitly define shards and replicas so primary and replica shards distribute across your data nodes:
+
+Java
+package com.example.search.model;
+
+import org.springframework.data.annotation.Id;
+import org.springframework.data.elasticsearch.annotations.Document;
+import org.springframework.data.elasticsearch.annotations.Field;
+import org.springframework.data.elasticsearch.annotations.FieldType;
+import org.springframework.data.elasticsearch.annotations.Setting;
+
+@Document(indexName = "products")
+@Setting(shards = 2, replicas = 1)
+public class ProductDocument {
+
+    @Id
+    private String id;
+
+    @Field(type = FieldType.Text, analyzer = "standard")
+    private String name;
+
+    @Field(type = FieldType.Keyword)
+    private String category;
+
+    @Field(type = FieldType.Double)
+    private Double price;
+
+    public ProductDocument() {}
+
+    public ProductDocument(String id, String name, String category, Double price) {
+        this.id = id;
+        this.name = name;
+        this.category = category;
+        this.price = price;
+    }
+
+    public String getId() { return id; }
+    public void setId(String id) { this.id = id; }
+    public String getName() { return name; }
+    public void setName(String name) { this.name = name; }
+    public String getCategory() { return category; }
+    public void setCategory(String category) { this.category = category; }
+    public Double getPrice() { return price; }
+    public void setPrice(Double price) { this.price = price; }
+}
+Repository (ProductRepository.java)
+Java
+package com.example.search.repository;
+
+import com.example.search.model.ProductDocument;
+import org.springframework.data.domain.Page;
+import org.springframework.data.domain.Pageable;
+import org.springframework.data.elasticsearch.repository.ElasticsearchRepository;
+
+public interface ProductRepository extends ElasticsearchRepository<ProductDocument, String> {
+    Page<ProductDocument> findByCategoryAndPriceLessThanEqual(
+            String category, Double maxPrice, Pageable pageable);
+}
+Search & Indexing Service (ProductSearchService.java)
+Uses ElasticsearchClient for typed queries and bulk indexing:
+
+Java
+package com.example.search.service;
+
+import co.elastic.clients.elasticsearch.ElasticsearchClient;
+import co.elastic.clients.elasticsearch.core.BulkRequest;
+import co.elastic.clients.elasticsearch.core.BulkResponse;
+import co.elastic.clients.elasticsearch.core.SearchResponse;
+import co.elastic.clients.elasticsearch.core.search.Hit;
+import com.example.search.model.ProductDocument;
+import com.example.search.repository.ProductRepository;
+import org.springframework.data.domain.Page;
+import org.springframework.data.domain.Pageable;
+import org.springframework.stereotype.Service;
+
+import java.io.IOException;
+import java.util.List;
+
+@Service
+public class ProductSearchService {
+
+    private final ProductRepository repository;
+    private final ElasticsearchClient client;
+
+    public ProductSearchService(ProductRepository repository, ElasticsearchClient client) {
+        this.repository = repository;
+        this.client = client;
+    }
+
+    public ProductDocument save(ProductDocument doc) {
+        return repository.save(doc);
+    }
+
+    public BulkResponse bulkIndex(List<ProductDocument> docs) throws IOException {
+        BulkRequest.Builder br = new BulkRequest.Builder();
+        for (ProductDocument doc : docs) {
+            br.operations(op -> op
+                .index(idx -> idx
+                    .index("products")
+                    .id(doc.getId())
+                    .document(doc)
+                )
+            );
+        }
+        return client.bulk(br.build());
+    }
+
+    public Page<ProductDocument> searchFiltered(String category, Double maxPrice, Pageable pageable) {
+        return repository.findByCategoryAndPriceLessThanEqual(category, maxPrice, pageable);
+    }
+
+    public List<ProductDocument> searchByName(String queryText) throws IOException {
+        SearchResponse<ProductDocument> response = client.search(s -> s
+                .index("products")
+                .query(q -> q
+                    .match(m -> m
+                        .field("name")
+                        .query(queryText)
+                    )
+                ),
+            ProductDocument.class
+        );
+        return response.hits().hits().stream()
+                .map(Hit::source)
+                .toList();
+    }
+}
+REST Controller (ProductController.java)
+Java
+package com.example.search.controller;
+
+import com.example.search.model.ProductDocument;
+import com.example.search.service.ProductSearchService;
+import org.springframework.data.domain.Page;
+import org.springframework.data.domain.PageRequest;
+import org.springframework.http.ResponseEntity;
+import org.springframework.web.bind.annotation.*;
+
+import java.io.IOException;
+import java.util.List;
+
+@RestController
+@RequestMapping("/api/products")
+public class ProductController {
+
+    private final ProductSearchService service;
+
+    public ProductController(ProductSearchService service) {
+        this.service = service;
+    }
+
+    @PostMapping
+    public ResponseEntity<ProductDocument> create(@RequestBody ProductDocument doc) {
+        return ResponseEntity.ok(service.save(doc));
+    }
+
+    @PostMapping("/bulk")
+    public ResponseEntity<Boolean> bulk(@RequestBody List<ProductDocument> docs) throws IOException {
+        var res = service.bulkIndex(docs);
+        return ResponseEntity.ok(!res.errors());
+    }
+
+    @GetMapping("/search")
+    public ResponseEntity<List<ProductDocument>> search(@RequestParam String q) throws IOException {
+        return ResponseEntity.ok(service.searchByName(q));
+    }
+
+    @GetMapping("/filter")
+    public ResponseEntity<Page<ProductDocument>> filter(
+            @RequestParam String category,
+            @RequestParam Double maxPrice,
+            @RequestParam(defaultValue = "0") int page,
+            @RequestParam(defaultValue = "10") int size) {
+        return ResponseEntity.ok(service.searchFiltered(category, maxPrice, PageRequest.of(page, size)));
+    }
+}
+5. Running and Verifying
+Start the cluster:
+
+Bash
+docker compose up -d
+Check cluster health (with 2 data nodes and replicas = 1, status should become green once shards allocate):
+
+Bash
+curl -k -u elastic:ChangeMeInProd123 "https://localhost:9200/_cluster/health?pretty"
+curl -k -u elastic:ChangeMeInProd123 "https://localhost:9200/_cat/nodes?v"
+Run your Spring Boot app (./mvnw spring-boot:run) and test indexing and search:
+
+Bash
+curl -X POST http://localhost:8080/api/products \
+  -H "Content-Type: application/json" \
+  -d '{"id":"1","name":"Mechanical Keyboard","category":"peripherals","price":129.99}'
+
+curl "http://localhost:8080/api/products/search?q=Keyboard"
+what do you mean by shards=2 and replicas=1
+
+In Elasticsearch (@Setting(shards = 2, replicas = 1)), an index is split into 2 primary shards for horizontal scaling, and each primary shard gets 1 replica copy for high availability and read throughput. That gives 4 shard copies in total across your data nodes.
+
+Primary and replica shards across nodes, AI generated
+Primary and replica shards across nodes. Source: Namaste Databricks - Medium
+1. What Each Setting Means
+shards = 2 (Primary shards): Your products index is divided into 2 independent Lucene index slices (P0 and P1). Each document is routed to one primary shard based on its ID (hash(id) % 2). More primary shards let you split large datasets and parallelise indexing across data nodes.
+
+replicas = 1 (Replicas per primary shard): Every primary shard has 1 duplicate copy (R0 for P0, and R1 for P1). Replicas are never placed on the same node as their own primary shard.
+
+2. How It Maps to Your 2 Data Nodes (es-data-1 and es-data-2)
+With shards = 2 and replicas = 1 on 2 data nodes, Elasticsearch typically places one primary and one replica on each node:
+
+Node	Shards Stored	Role
+es-data-1	P0 (Primary 0) + R1 (Replica of Primary 1)	Holds half the primary data and backs up es-data-2's primary shard
+es-data-2	P1 (Primary 1) + R0 (Replica of Primary 0)	Holds the other half of primary data and backs up es-data-1's primary shard
+3. Why This Matters in Production
+Fault tolerance (replicas = 1): If es-data-1 crashes, R0 on es-data-2 is promoted to primary so no data is lost and reads/writes keep working. Cluster health stays yellow if only 1 data node is running (because a replica cannot share a node with its primary), and turns green once all primaries and replicas are allocated across separate data nodes.
+
+Read scaling: Search requests can hit both primary and replica shards, roughly doubling read capacity compared to replicas = 0.
+
+Write & storage trade-off: Every new or updated document is indexed on the primary shard and then replicated to its replica shard, increasing write work and roughly doubling disk usage (1 + replicas copies of the data).
+
+Changing later: You can update number_of_replicas live on an existing index without reindexing, whereas number_of_shards (primary count) is fixed at index creation and requires reindexing to change.
+
+Want to see how to size shards and tune replicas for your workload?
+
+Yes
+what is the role of master node in this is it storing the data of document
+
+No — a dedicated master node (node.roles=master) does not store your document data or host primary/replica shards.
+
+In your setup (es-master-1, es-master-2, es-master-3), those nodes act as the control plane (brain) of the cluster, while es-data-1 and es-data-2 act as the data plane that actually stores documents and runs searches.
+
+1. What a Master Node Actually Does
+Elects the cluster leader: Master-eligible nodes vote to elect a single active master node. Having 3 master nodes lets the cluster maintain quorum (at least 2 nodes) and survive 1 master node going down without split-brain.
+
+Maintains cluster state: It tracks cluster-wide metadata—which indices exist, their mappings/settings, which nodes are alive, and which node holds each shard.
+
+Manages shard allocation & topology: When you create an index, add a node, or lose a data node, the master decides where shards live and promotes replicas to primaries when needed.
+
+Broadcasts state updates: Whenever cluster metadata changes, the master pushes the updated cluster state to all other nodes so everyone stays in sync.
+
+2. What a Master Node Does Not Do
+Does not store documents: Product JSON documents, inverted indices, and Lucene segments live on data nodes (es-data-1, es-data-2), not master nodes.
+
+Does not execute search or indexing heavy lifting: Query parsing, shard scatter-gather, aggregations, and document indexing happen on data/ingest/coordinating nodes.
+
+Does not need large data disks: Master nodes only need small, fast disk space for cluster state/metadata—not terabytes of shard storage.
+
+3. Why Separate Master Nodes from Data Nodes?
+In production, keeping node.roles=master separate from node.roles=data protects cluster stability:
+
+A heavy bulk load or expensive aggregation on a data node can cause high heap pressure or garbage collection pauses.
+
+If a node carries both roles and gets overloaded, it could become slow or unresponsive to cluster coordination, risking leadership instability.
+
+Dedicated master nodes stay lightweight and predictable so cluster management stays fast even when data nodes are under heavy load.
+
+(Note: The es_master_1_data volume in the Compose file stores Elasticsearch's internal node data directory—such as cluster state metadata—not your products index shards.)
+
+Want to see what happens to shards and cluster health when a data node fails?
+
+Yes
+What happens to shards, replicas, and cluster health in Elasticsearch when a data node goes down and comes back up?
+
+When a data node goes down and then comes back up in your cluster (shards = 2, replicas = 1, with es-data-1 and es-data-2), Elasticsearch automatically promotes surviving replicas, shifts cluster health to yellow (or red if an entire shard has no copy left), and later rebalances when the node returns.
+
+1. When a Data Node Goes Down (e.g., es-data-1 stops)
+Master detects failure & promotes replicas: The active master node notices es-data-1 is missing, updates cluster state, and promotes any replica shard on es-data-2 whose primary was on es-data-1 (such as R1 becoming the new P1).
+
+Reads and writes continue: Because replicas = 1 gave every primary shard a backup on the other node, all primary shards still exist—so search and indexing continue without data loss.
+
+Cluster health becomes yellow:
+
+green: All primary and replica shards are allocated.
+
+yellow: All primary shards are allocated, but one or more replica shards are unassigned (because es-data-2 cannot hold both a primary and its own replica).
+
+red: At least one primary shard is unassigned (for example, if replicas = 0 or both copies of a shard were lost).
+
+Delayed allocation grace period: By default, Elasticsearch waits briefly (index.unassigned.node_left.delayed_timeout, typically 1m) before reallocating unassigned replicas elsewhere, avoiding unnecessary disk churn if a container restarts quickly.
+
+2. While the Node Is Down
+Every shard on es-data-2 tracks changes made while es-data-1 was offline so Elasticsearch knows which Lucene segments and operations es-data-1 missed.
+
+If es-data-2 also goes down while es-data-1 is still stopped, any shard whose only copy was on es-data-2 cannot be served until es-data-2 returns (turning health red).
+
+3. When the Data Node Comes Back Up (es-data-1 restarts)
+Rejoins the cluster: es-data-1 discovers the master nodes (discovery.seed_hosts) and joins as a data,ingest node.
+
+Incremental recovery (not full copy): Instead of copying the entire shard from scratch, Elasticsearch compares what es-data-1 already has locally against the current primary on es-data-2 and transfers only the missing operations/segments.
+
+Rebalancing & health returns to green: Missing replicas are allocated back onto es-data-1 (and shards may rebalance across nodes based on allocation settings). Once all primary and replica shards are active and assigned, cluster health returns to green.
+
+How to Inspect This Live in Your Setup
+Bash
+# Watch cluster health and shard counts
+curl -k -u elastic:ChangeMeInProd123 "https://localhost:9200/_cluster/health?pretty"
+
+# See exact shard placement, state (STARTED, UNASSIGNED, RELOCATING), and node
+curl -k -u elastic:ChangeMeInProd123 "https://localhost:9200/_cat/shards/products?v"
+Want to see how to test this failure and recovery with Docker Compose?
+
+Yes
+is it necessary to add master nodes or can we just use data nodes
+
+No — you cannot run a cluster with only data nodes (node.roles=data and no master role anywhere). A cluster requires at least one master-eligible node to elect a master and manage cluster state.   
+Elastic
+
+However, you do not always need dedicated master-only nodes. Data nodes can also carry the master role (node.roles=master,data,ingest) in smaller or lighter workloads.   
+Elastic
+
+1. Why Pure Data-Only Nodes Won't Work
+If every node has node.roles=data (and no master role), no node can be elected cluster leader. Without an elected master, the cluster cannot create/delete indices, assign shards, track node membership, or publish cluster state updates.   
+Medium - Medium
+
+2. Two Practical Alternatives to Dedicated Master Nodes
+Approach	How It's Configured	Best For	Trade-Off
+Combined Master + Data Nodes	E.g., 3 nodes with node.roles=master,data,ingest	Small-to-medium clusters, dev/staging, or cost-sensitive setups	Heavy search/indexing or heap pressure on a node can slow down cluster management
+3 Master-Eligible + Voting-Only / Data	Use 3 master-eligible nodes (or a voting-only node to reach 3 votes) + data nodes	High-availability clusters needing quorum (survives 1 node failure) with fewer full-sized nodes	Still requires quorum planning (odd count of master-eligible voters, ideally 3 for HA)
+3. Rule of Thumb for Choosing
+Use 3 dedicated master nodes + data nodes (as in the first setup) when data volume, indexing rate, or query concurrency is high and you want cluster stability isolated from data-node spikes.   
+Medium - Medium
+
+Use 3 combined master,data nodes if you want high availability (quorum of 2 out of 3) on a tighter budget and your workload won't saturate CPU/heap on the nodes.
+
+Avoid a 2-node master-eligible setup for production high availability—if 1 of 2 master-eligible nodes goes down, quorum (2 needed out of 2) is lost and the cluster cannot elect a master or update cluster state.
+
+Want me to adapt the Docker Compose file to 3 combined master+data nodes?
+
+Yes
+what if master node is crashed
+
+When a master node crashes, what happens depends on whether quorum (a majority of master-eligible voting nodes) still survives.
+
+With 3 master-eligible nodes (es-master-1, es-master-2, es-master-3), quorum is 2 out of 3. If 1 master node crashes, the remaining 2 elect a new leader automatically and the cluster keeps running. If 2 or more master nodes crash, quorum is lost and cluster-state mutations/elections pause until enough master nodes recover.
+
+1. Scenario A: 1 of 3 Master Nodes Crashes (Quorum Survives)
+Automatic re-election: The remaining 2 master-eligible nodes detect the failure and elect a new active master node, typically within a few seconds.
+
+Normal operations continue: Indexing, search, shard allocation, and metadata updates continue. Because master nodes do not store document shards, no document data is lost from a master crash.
+
+Action needed: Bring the crashed master node back up so you have 3 voting nodes again (restoring tolerance for a second master failure).
+
+2. Scenario B: 2 of 3 Master Nodes Crash (Quorum Lost)
+No master election or state changes: With only 1 master-eligible node alive, quorum (2) cannot be reached. The cluster cannot elect a master, create/delete indices, or assign/reallocate shards.
+
+Data nodes may stop serving writes/state updates: Depending on cluster state and timing, cluster coordination stalls until at least 2 master-eligible nodes are reachable again.
+
+Action needed: Restart at least one of the crashed master nodes so 2 of the 3 master-eligible nodes can form quorum and elect a leader.
+
+3. How to Check and Recover in Your Docker Compose Setup
+1
+Check Cluster Health and Master Node Status
+1 min
+Run the cluster health and node list commands against an available HTTP endpoint (9200 or 9201).
+
+Bash
+curl -k -u elastic:ChangeMeInProd123 "https://localhost:9200/_cluster/health?pretty"
+curl -k -u elastic:ChangeMeInProd123 "https://localhost:9200/_cat/nodes?v"
+Verification: _cat/nodes shows the surviving master-eligible nodes (m in the node.role column, with * marking the active elected master).
+
+2
+Inspect Logs of the Crashed Master Container
+2 min
+Check why the master container exited (such as OOM kill or disk/cert issue).
+
+Bash
+docker ps -a --filter "name=es-master"
+docker logs --tail 100 es-master-1
+Verification: Logs show the exit reason or error message without a clean shutdown signal.
+
+3
+Restart the Master Container
+1–2 min
+Start the stopped master node and verify it rejoins the cluster.
+
+Bash
+docker compose up -d es-master-1
+curl -k -u elastic:ChangeMeInProd123 "https://localhost:9200/_cat/master?v"
+Verification: _cat/nodes lists all 3 master nodes again, and _cluster/health reports green (assuming data shards are also allocated).
+
+Avoid Force-Quorum Overrides Unless Permanently Lost
+Never manually force a single remaining master node to take over while other master nodes might still be running or partitioned—doing so can cause split-brain or divergent cluster state. Only use Elasticsearch's cluster.election.initial_voting_configuration_nodes / voting-configuration recovery procedure if master nodes are permanently destroyed and cannot return.
+
+here i have 2 shards so will elasticsearch automatically distribute data between the two or do i need to do it manually
+
+Elasticsearch automatically distributes data across your 2 primary shards — you do not need to route or split documents manually.
+
+When you index a document (whether via repository.save(...), client.bulk(...), or client.index(...)), Elasticsearch calculates which shard owns that document automatically and sends it to the right place.
+
+1. How Automatic Routing Works
+Default routing by document ID: Elasticsearch hashes the document's _id (e.g., "1") and maps it deterministically to one of the 2 primary shards (P0 or P1). Every update, read, or delete for that same _id lands on that same shard.
+
+Replication is also automatic: Once indexed into the primary shard (P0 or P1), Elasticsearch automatically replicates the change to its matching replica shard (R0 or R1) on the other data node before acknowledging the write.
+
+Custom routing is optional: You only pass a custom routing key (for example, tenantId or customerId) if you intentionally want related documents grouped on the same shard for performance or multi-tenant isolation.
+
+2. Two Practical Caveats to Watch For
+Hash distribution is not always 50/50: Hashing document IDs spreads documents across both shards, but with a small number of documents or non-uniform IDs, one shard might hold slightly more documents than the other. Over larger document counts, distribution evens out.
+
+Shard count vs. document count: Primary shard count (2) is fixed at index creation. Adding more documents will not automatically create a 3rd primary shard—you reindex into a new index if you ever need more primary shards.
+
+3. How to Check Document & Shard Distribution
+Run this check against your cluster to see how documents and shards are distributed across nodes:
+
+Bash
+curl -k -u elastic:ChangeMeInProd123 "https://localhost:9200/_cat/shards/products?v&h=index,shard,prirep,state,docs,store,node"
+prirep (p / r): Shows primary vs. replica shards.
+
+docs: Shows how many documents sit on each shard copy.
+
+node: Confirms which data node (es-data-1 or es-data-2) holds each shard.
+
+Want to see how custom routing works when grouping related documents together?
+
+Yes
+right now i am not using TLS so how will the docker compose file will be configured
+
+Without TLS, you can remove the setup certificate container and es_certs volume, and set xpack.security.enabled=false on every node. In Elasticsearch 8.x, disabling security turns off TLS and authentication together, so HTTP runs over plain http:// without certificates or passwords.
+
+Important: If you already started this cluster earlier with security enabled, run docker compose down -v first so old auto-configured security state or volumes do not conflict.
+
+1. Updated docker-compose.yml (No TLS)
+YAML
+services:
+  es-master-1: &master-base
+    image: docker.elastic.co/elasticsearch/elasticsearch:8.15.0
+    container_name: es-master-1
+    environment:
+      - node.name=es-master-1
+      - cluster.name=prod-es-cluster
+      - node.roles=master
+      - cluster.initial_master_nodes=es-master-1,es-master-2,es-master-3
+      - discovery.seed_hosts=es-master-1,es-master-2,es-master-3
+      - xpack.security.enabled=false
+      - "ES_JAVA_OPTS=-Xms1g -Xmx1g"
+    ulimits:
+      memlock:
+        soft: -1
+        hard: -1
+    volumes:
+      - es_master_1_data:/usr/share/elasticsearch/data
+    healthcheck:
+      test: ["CMD-SHELL", "curl -s http://localhost:9200/_cluster/health | grep -qE '\"status\":\"(green|yellow)\"'"]
+      interval: 15s
+      timeout: 10s
+      retries: 10
+    networks:
+      - es_net
+
+  es-master-2:
+    <<: *master-base
+    container_name: es-master-2
+    environment:
+      - node.name=es-master-2
+      - cluster.name=prod-es-cluster
+      - node.roles=master
+      - cluster.initial_master_nodes=es-master-1,es-master-2,es-master-3
+      - discovery.seed_hosts=es-master-1,es-master-2,es-master-3
+      - xpack.security.enabled=false
+      - "ES_JAVA_OPTS=-Xms1g -Xmx1g"
+    volumes:
+      - es_master_2_data:/usr/share/elasticsearch/data
+
+  es-master-3:
+    <<: *master-base
+    container_name: es-master-3
+    environment:
+      - node.name=es-master-3
+      - cluster.name=prod-es-cluster
+      - node.roles=master
+      - cluster.initial_master_nodes=es-master-1,es-master-2,es-master-3
+      - discovery.seed_hosts=es-master-1,es-master-2,es-master-3
+      - xpack.security.enabled=false
+      - "ES_JAVA_OPTS=-Xms1g -Xmx1g"
+    volumes:
+      - es_master_3_data:/usr/share/elasticsearch/data
+
+  es-data-1:
+    image: docker.elastic.co/elasticsearch/elasticsearch:8.15.0
+    container_name: es-data-1
+    environment:
+      - node.name=es-data-1
+      - cluster.name=prod-es-cluster
+      - node.roles=data,ingest
+      - cluster.initial_master_nodes=es-master-1,es-master-2,es-master-3
+      - discovery.seed_hosts=es-master-1,es-master-2,es-master-3
+      - xpack.security.enabled=false
+      - "ES_JAVA_OPTS=-Xms2g -Xmx2g"
+    ports:
+      - "9200:9200"
+    ulimits:
+      memlock:
+        soft: -1
+        hard: -1
+    volumes:
+      - es_data_1_data:/usr/share/elasticsearch/data
+    depends_on:
+      es-master-1:
+        condition: service_healthy
+      es-master-2:
+        condition: service_healthy
+      es-master-3:
+        condition: service_healthy
+    networks:
+      - es_net
+
+  es-data-2:
+    image: docker.elastic.co/elasticsearch/elasticsearch:8.15.0
+    container_name: es-data-2
+    environment:
+      - node.name=es-data-2
+      - cluster.name=prod-es-cluster
+      - node.roles=data,ingest
+      - cluster.initial_master_nodes=es-master-1,es-master-2,es-master-3
+      - discovery.seed_hosts=es-master-1,es-master-2,es-master-3
+      - xpack.security.enabled=false
+      - "ES_JAVA_OPTS=-Xms2g -Xmx2g"
+    ports:
+      - "9201:9200"
+    ulimits:
+      memlock:
+        soft: -1
+        hard: -1
+    volumes:
+      - es_data_2_data:/usr/share/elasticsearch/data
+    depends_on:
+      es-master-1:
+        condition: service_healthy
+      es-master-2:
+        condition: service_healthy
+      es-master-3:
+        condition: service_healthy
+    networks:
+      - es_net
+
+volumes:
+  es_master_1_data:
+  es_master_2_data:
+  es_master_3_data:
+  es_data_1_data:
+  es_data_2_data:
+
+networks:
+  es_net:
+    driver: bridge
+2. Updated Spring Boot application.yml
+Switch uris to http:// and remove the ssl bundle and credentials:
+
+YAML
+spring:
+  elasticsearch:
+    uris: http://localhost:9200,http://localhost:9201
+    connection-timeout: 5s
+    socket-timeout: 30s
+Verify with curl over HTTP:
+
+Bash
+curl -s "http://localhost:9200/_cluster/health?pretty"
+Unencrypted & Unauthenticated Access Risk
+Setting xpack.security.enabled=false disables both TLS and authentication. Anyone able to reach port 9200 or 9201 can read, modify, or delete indices without credentials—keep ports bound to 127.0.0.1 or an isolated private Docker/VPC network, and enable TLS/security before exposing to untrusted networks.
+
+Want me to bind ports to localhost and add the Spring Boot app service?
+
+Yes
+Update the Docker Compose file to bind Elasticsearch ports to 127.0.0.1 and include the Spring Boot service without TLS.
+
+Bind 9200 and 9201 to 127.0.0.1 (127.0.0.1:9200:9200 and 127.0.0.1:9201:9200) so Elasticsearch is not exposed on all network interfaces, and add a spring-boot-app service on es_net pointing to http://es-data-1:9200,http://es-data-2:9200.
+
+1. Multi-Stage Dockerfile for Spring Boot
+Place this Dockerfile in your Spring Boot project root (alongside pom.xml):
+
+Dockerfile
+# Build stage
+FROM eclipse-temurin:21-jdk-alpine AS build
+WORKDIR /workspace
+COPY .mvn/ .mvn/
+COPY mvnw pom.xml ./
+RUN ./mvnw dependency:go-offline -B
+COPY src ./src
+RUN ./mvnw package -DskipTests -B
+
+# Runtime stage
+FROM eclipse-temurin:21-jre-alpine
+WORKDIR /app
+RUN addgroup -S spring && adduser -S spring -G spring
+USER spring:spring
+COPY --from=build /workspace/target/*.jar app.jar
+EXPOSE 8080
+HEALTHCHECK --interval=15s --timeout=5s --retries=10 \
+  CMD wget -qO- http://localhost:8080/actuator/health | grep -q '"status":"UP"' || exit 1
+ENTRYPOINT ["java", "-XX:+UseContainerSupport", "-XX:MaxRAMPercentage=75.0", "-jar", "app.jar"]
+2. Updated docker-compose.yml (127.0.0.1 Binding + Spring Boot Service, No TLS)
+YAML
+services:
+  es-master-1: &master-base
+    image: docker.elastic.co/elasticsearch/elasticsearch:8.15.0
+    container_name: es-master-1
+    environment:
+      - node.name=es-master-1
+      - cluster.name=prod-es-cluster
+      - node.roles=master
+      - cluster.initial_master_nodes=es-master-1,es-master-2,es-master-3
+      - discovery.seed_hosts=es-master-1,es-master-2,es-master-3
+      - xpack.security.enabled=false
+      - "ES_JAVA_OPTS=-Xms1g -Xmx1g"
+    ulimits:
+      memlock:
+        soft: -1
+        hard: -1
+    volumes:
+      - es_master_1_data:/usr/share/elasticsearch/data
+    healthcheck:
+      test: ["CMD-SHELL", "curl -s http://localhost:9200/_cluster/health | grep -qE '\"status\":\"(green|yellow)\"'"]
+      interval: 15s
+      timeout: 10s
+      retries: 10
+    networks:
+      - es_net
+
+  es-master-2:
+    <<: *master-base
+    container_name: es-master-2
+    environment:
+      - node.name=es-master-2
+      - cluster.name=prod-es-cluster
+      - node.roles=master
+      - cluster.initial_master_nodes=es-master-1,es-master-2,es-master-3
+      - discovery.seed_hosts=es-master-1,es-master-2,es-master-3
+      - xpack.security.enabled=false
+      - "ES_JAVA_OPTS=-Xms1g -Xmx1g"
+    volumes:
+      - es_master_2_data:/usr/share/elasticsearch/data
+
+  es-master-3:
+    <<: *master-base
+    container_name: es-master-3
+    environment:
+      - node.name=es-master-3
+      - cluster.name=prod-es-cluster
+      - node.roles=master
+      - cluster.initial_master_nodes=es-master-1,es-master-2,es-master-3
+      - discovery.seed_hosts=es-master-1,es-master-2,es-master-3
+      - xpack.security.enabled=false
+      - "ES_JAVA_OPTS=-Xms1g -Xmx1g"
+    volumes:
+      - es_master_3_data:/usr/share/elasticsearch/data
+
+  es-data-1:
+    image: docker.elastic.co/elasticsearch/elasticsearch:8.15.0
+    container_name: es-data-1
+    environment:
+      - node.name=es-data-1
+      - cluster.name=prod-es-cluster
+      - node.roles=data,ingest
+      - cluster.initial_master_nodes=es-master-1,es-master-2,es-master-3
+      - discovery.seed_hosts=es-master-1,es-master-2,es-master-3
+      - xpack.security.enabled=false
+      - "ES_JAVA_OPTS=-Xms2g -Xmx2g"
+    ports:
+      - "127.0.0.1:9200:9200"
+    ulimits:
+      memlock:
+        soft: -1
+        hard: -1
+    volumes:
+      - es_data_1_data:/usr/share/elasticsearch/data
+    healthcheck:
+      test: ["CMD-SHELL", "curl -s http://localhost:9200/_cluster/health | grep -qE '\"status\":\"(green|yellow)\"'"]
+      interval: 15s
+      timeout: 10s
+      retries: 10
+    depends_on:
+      es-master-1:
+        condition: service_healthy
+      es-master-2:
+        condition: service_healthy
+      es-master-3:
+        condition: service_healthy
+    networks:
+      - es_net
+
+  es-data-2:
+    image: docker.elastic.co/elasticsearch/elasticsearch:8.15.0
+    container_name: es-data-2
+    environment:
+      - node.name=es-data-2
+      - cluster.name=prod-es-cluster
+      - node.roles=data,ingest
+      - cluster.initial_master_nodes=es-master-1,es-master-2,es-master-3
+      - discovery.seed_hosts=es-master-1,es-master-2,es-master-3
+      - xpack.security.enabled=false
+      - "ES_JAVA_OPTS=-Xms2g -Xmx2g"
+    ports:
+      - "127.0.0.1:9201:9200"
+    ulimits:
+      memlock:
+        soft: -1
+        hard: -1
+    volumes:
+      - es_data_2_data:/usr/share/elasticsearch/data
+    healthcheck:
+      test: ["CMD-SHELL", "curl -s http://localhost:9200/_cluster/health | grep -qE '\"status\":\"(green|yellow)\"'"]
+      interval: 15s
+      timeout: 10s
+      retries: 10
+    depends_on:
+      es-master-1:
+        condition: service_healthy
+      es-master-2:
+        condition: service_healthy
+      es-master-3:
+        condition: service_healthy
+    networks:
+      - es_net
+
+  spring-boot-app:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: spring-boot-app
+    environment:
+      - SPRING_ELASTICSEARCH_URIS=http://es-data-1:9200,http://es-data-2:9200
+    ports:
+      - "127.0.0.1:8080:8080"
+    depends_on:
+      es-data-1:
+        condition: service_healthy
+      es-data-2:
+        condition: service_healthy
+    restart: unless-stopped
+    networks:
+      - es_net
+
+volumes:
+  es_master_1_data:
+  es_master_2_data:
+  es_master_3_data:
+  es_data_1_data:
+  es_data_2_data:
+
+networks:
+  es_net:
+    driver: bridge
+3. Build, Start, and Verify
+Bash
+docker compose up -d --build
+Verify 127.0.0.1 port binding: Run docker compose ps and confirm ports show 127.0.0.1:9200->9200/tcp, 127.0.0.1:9201->9200/tcp, and 127.0.0.1:8080->8080/tcp.
+
+Verify Spring Boot + Elasticsearch connectivity: Run curl -s [http://127.0.0.1:8080/actuator/health](http://127.0.0.1:8080/actuator/health) and confirm "status":"UP" (with elasticsearch included if actuator health details are enabled).
+
+management:
+
+endpoints:
+
+web:
+
+exposure:
+
+include: health,info,elasticsearch what about this do i need to add this or not
+
+No — you do not need elasticsearch in management.endpoints.web.exposure.include.
+
+management.endpoints.web.exposure.include lists Actuator endpoint IDs (such as health or info) that map to /actuator/<id> URLs. Spring Boot does not expose a built-in top-level actuator endpoint named elasticsearch—instead, Elasticsearch status is reported as a health indicator inside /actuator/health when spring-boot-starter-actuator is on the classpath.   
+Spring
+
+1. What to Use Instead
+If you want /actuator/health to report whether Elasticsearch is reachable (and show component details):
+
+YAML
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info
+  endpoint:
+    health:
+      show-details: always # or when-authorized in production
+health: Exposes /actuator/health, which automatically checks Elasticsearch alongside other configured health indicators.
+
+info: Exposes /actuator/info (optional—only keep it if you expose build/app metadata there).
+
+If you don't use Actuator at all: You can remove the management: block and spring-boot-starter-actuator dependency completely.
+
+2. How to Verify
+After starting your app, check /actuator/health:
+
+Bash
+curl -s http://127.0.0.1:8080/actuator/health | head -c 500
+Success: Returns HTTP 200 with "status":"UP" and an elasticsearch component entry under components when show-details is enabled.
+
+If Elasticsearch is down: /actuator/health reflects the failed Elasticsearch check (making it useful for container or readiness checks).
